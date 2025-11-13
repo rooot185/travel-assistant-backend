@@ -2,6 +2,8 @@ const express = require('express');
 const db = require('../database/init');
 const { authenticateToken } = require('../middleware/auth');
 const { validateTravelPlan } = require('../middleware/validation');
+const axios = require('axios');
+const { getLocationDetails } = require('../services/map');
 
 const router = express.Router();
 
@@ -18,19 +20,117 @@ router.post('/generate', authenticateToken, validateTravelPlan, async (req, res)
       additionalRequirements
     } = req.body;
 
-    // Mock AI travel plan generation
-    // In a real implementation, this would call the DeepSeek API
-    const mockTravelPlan = generateMockTravelPlan({
-      destination,
-      startDate,
-      days,
-      travelers,
-      budget,
-      preferences,
-      additionalRequirements
-    });
+    const prompt = `
+      You are an expert travel planning API. Your task is to generate a detailed travel plan.
+      You MUST respond with ONLY a single, valid JSON object. Do not include any markdown formatting (like \`\`\`json) or any other explanatory text. The JSON object must strictly adhere to the following schema:
 
-    res.json(mockTravelPlan);
+      {
+        "travel_plan": {
+          "destination": "string",
+          "start_date": "string (format: YYYY-MM-DD)",
+          "duration": "string (e.g., '3天')",
+          "travelers": "number",
+          "total_budget": "string (e.g., '2000 CNY')",
+          "preferences": ["string"],
+          "additional_requirements": "string",
+          "budget_breakdown": {
+            "accommodation": "string",
+            "food": "string",
+            "transportation": "string",
+            "attractions": "string"
+          },
+          "itinerary": {
+            "day_1": {
+              "date": "string (format: YYYY-MM-DD)",
+              "theme": "string",
+              "morning": { "time": "string", "activity": "string", "location": "string", "cost": "string", "description": "string" },
+              "lunch": { "time": "string", "activity": "string", "location": "string", "cost": "string", "description": "string" },
+              "afternoon": { "time": "string", "activity": "string", "location": "string", "cost": "string", "description": "string" },
+              "evening": { "time": "string", "activity": "string", "location": "string", "cost": "string", "description": "string" }
+            }
+            // ... more days following the same structure
+          },
+          "accommodation_suggestion": {
+            "type": "string",
+            "location": "string",
+            "estimated_cost": "string",
+            "recommendation": "string"
+          },
+          "transportation_tips": {
+            "metro": "string",
+            "bus": "string",
+            "walking": "string"
+          },
+          "food_recommendations": ["string"],
+          "money_saving_tips": ["string"]
+        }
+      }
+
+      Now, generate the travel plan for the following user request, strictly adhering to the JSON schema provided above:
+      - Destination: ${destination}
+      - Start Date: ${startDate}
+      - Duration: ${days} days
+      - Number of Travelers: ${travelers}
+      - Budget: ${budget} CNY
+      - Preferences: ${preferences.join(', ')}
+      - Additional Requirements: ${additionalRequirements}
+    `;
+
+    const response = await axios.post(
+      `${process.env.DEEPSEEK_BASE_URL}/v1/chat/completions`,
+      {
+        model: 'deepseek-chat',
+        messages: [
+          {
+            content: 'You are a helpful travel assistant.',
+            role: 'system'
+          },
+          {
+            content: prompt,
+            role: 'user'
+          }
+        ],
+        stream: false
+      },
+      {
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${process.env.DEEPSEEK_API_KEY}`
+        },
+        proxy: false
+      }
+    );
+
+    const rawContent = response.data.choices[0].message.content;
+    const jsonMatch = rawContent.match(/```json\n([\s\S]*?)\n```/);
+    const jsonString = jsonMatch ? jsonMatch[1] : rawContent;
+    
+    let travelPlan = JSON.parse(jsonString);
+
+    // Enrich with map data
+    if (travelPlan.travel_plan && travelPlan.travel_plan.itinerary) {
+      for (const dayKey in travelPlan.travel_plan.itinerary) {
+        const day = travelPlan.travel_plan.itinerary[dayKey];
+        const timeSlots = ['morning', 'lunch', 'afternoon', 'evening'];
+
+        for (const slot of timeSlots) {
+          if (day[slot] && day[slot].location) {
+            const locationDetails = await getLocationDetails(day[slot].location);
+            if (locationDetails) {
+              day[slot].locationDetails = {
+                name: locationDetails.name,
+                address: locationDetails.address,
+                coordinates: locationDetails.location,
+                rating: locationDetails.biz_ext ? locationDetails.biz_ext.rating : 'N/A',
+                photos: locationDetails.photos && locationDetails.photos.length > 0 ? locationDetails.photos.map(p => p.url) : []
+              };
+            }
+          }
+        }
+      }
+    }
+
+    res.json(travelPlan);
   } catch (error) {
     console.error('Travel plan generation error:', error);
     res.status(500).json({
@@ -55,12 +155,12 @@ router.post('/save', authenticateToken, async (req, res) => {
 
     const {
       destination,
-      startDate,
-      days,
+      start_date,
+      duration,
       travelers,
-      budget,
+      total_budget,
       preferences = [],
-      additionalRequirements = ''
+      additional_requirements = ''
     } = planData;
 
     db.run(
@@ -70,12 +170,12 @@ router.post('/save', authenticateToken, async (req, res) => {
       [
         userId,
         destination,
-        startDate,
-        days,
+        start_date,
+        duration,
         travelers,
-        budget,
+        total_budget,
         JSON.stringify(preferences),
-        additionalRequirements,
+        additional_requirements,
         JSON.stringify(planData)
       ],
       function(err) {
@@ -219,125 +319,5 @@ router.delete('/:id', authenticateToken, (req, res) => {
     });
   }
 });
-
-// Mock travel plan generator
-function generateMockTravelPlan(params) {
-  const {
-    destination,
-    startDate,
-    days,
-    travelers,
-    budget,
-    preferences = [],
-    additionalRequirements = ''
-  } = params;
-
-  const dailyBudget = Math.floor(budget / days);
-  const itinerary = [];
-
-  // Generate daily itinerary
-  for (let day = 1; day <= days; day++) {
-    const currentDate = new Date(startDate);
-    currentDate.setDate(currentDate.getDate() + day - 1);
-
-    itinerary.push({
-      day,
-      date: currentDate.toISOString().split('T')[0],
-      schedule: [
-        {
-          time: "09:00-12:00",
-          activity: `探索${destination}主要景点`,
-          description: `参观${destination}最著名的景点和地标建筑`,
-          location: `${destination}市中心`
-        },
-        {
-          time: "12:00-13:30",
-          activity: "午餐时间",
-          description: "品尝当地特色美食",
-          location: "当地餐厅"
-        },
-        {
-          time: "14:00-17:00",
-          activity: `文化体验活动`,
-          description: `深入了解${destination}的文化和历史`,
-          location: `${destination}文化区`
-        },
-        {
-          time: "18:00-20:00",
-          activity: "晚餐与休闲",
-          description: "享受当地美食和夜生活",
-          location: "特色餐厅"
-        }
-      ],
-      accommodation: {
-        name: `${destination}精品酒店`,
-        address: `${destination}市中心`,
-        price: Math.floor(dailyBudget * 0.4)
-      },
-      restaurants: [
-        {
-          name: `${destination}特色餐厅`,
-          type: "当地菜系",
-          price: Math.floor(dailyBudget * 0.2)
-        }
-      ],
-      transportation: [
-        {
-          from: "酒店",
-          to: "景点",
-          method: "公共交通",
-          duration: "30分钟",
-          cost: Math.floor(dailyBudget * 0.1)
-        }
-      ],
-      tips: [
-        "记得携带相机记录美好时刻",
-        "穿着舒适的鞋子便于步行",
-        "注意当地天气变化"
-      ],
-      dailyBudget
-    });
-  }
-
-  return {
-    destination,
-    days,
-    travelers,
-    budget,
-    preferences,
-    summary: `为您精心规划的${destination}${days}日游行程，总预算${budget}元，适合${travelers}人出行`,
-    itinerary,
-    budgetBreakdown: [
-      {
-        category: "住宿",
-        amount: Math.floor(budget * 0.4),
-        percentage: 40
-      },
-      {
-        category: "餐饮",
-        amount: Math.floor(budget * 0.3),
-        percentage: 30
-      },
-      {
-        category: "交通",
-        amount: Math.floor(budget * 0.15),
-        percentage: 15
-      },
-      {
-        category: "景点门票",
-        amount: Math.floor(budget * 0.1),
-        percentage: 10
-      },
-      {
-        category: "购物娱乐",
-        amount: Math.floor(budget * 0.05),
-        percentage: 5
-      }
-    ],
-    weatherTips: "建议携带雨具，注意防晒",
-    safetyTips: "保管好个人财物，注意交通安全",
-    essentials: ["身份证件", "充电宝", "常用药品", "防晒用品"]
-  };
-}
 
 module.exports = router;
